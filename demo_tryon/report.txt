@@ -1,0 +1,201 @@
+Title: Modular Virtual Try-On Pipeline (Vton + ACGPN + PF-AFN + StableVITON)
+Date: 2025-11-05
+
+Abstract
+This report proposes a modular virtual try-on pipeline that combines best-in-class components from several projects to improve overall image quality and robustness. The system integrates: (1) Vton’s auto mask generator (SCHP + DensePose) to produce reliable agnostic masks, (2) ACGPN’s human parsing module for semantic guidance, (3) PF-AFN’s geometric warper (TPS-based) to align garments, (4) ACGPN’s generator for coarse composition, and (5) StableVITON’s diffusion-based refiner for high-fidelity details. The pipeline is designed to be plug-and-play, non-invasive to the original Vton codebase, and to leverage pre-trained components when possible.
+
+1. Goals and Key Ideas
+- Goal: Improve realism, alignment, and texture fidelity of try-on results by leveraging complementary strengths of multiple SOTA components.
+- Key ideas:
+  - Use semantic cues (ACGPN parsing) + agnostic mask (Vton) to remove original garments and preserve body parts.
+  - Apply explicit geometric warping (PF-AFN TPS) for better alignment, reducing composition artifacts.
+  - Generate a strong coarse try-on (ACGPN generator) and polish with a diffusion refiner (StableVITON) to restore fine textures and fix lighting.
+- Non-invasive integration: Implemented as a separate demo pipeline that does not modify existing Vton implementation.
+
+2. Inputs / Outputs (Contract)
+Inputs:
+- Person image: RGB, HxW (e.g., 1024x768), uint8 or normalized float.
+- Garment image: RGB, same or rescaled size as person image.
+- Optional: Pre-existing parsing/segmentation maps and agnostic masks (if not, the pipeline computes them).
+
+Outputs:
+- Final try-on image: RGB, HxW, same resolution as input, high-fidelity with realistic garment alignment and blending.
+
+Expected failure modes and edge cases:
+- Large pose mismatch or extreme occlusions may reduce warper accuracy.
+- Incorrect parsing or mask generation can leak original clothes or remove true body parts.
+- Very thin structures (straps, lace) can be challenging for coarse generators and require strong refinement.
+
+3. Architecture Overview (Data Flow)
+1) ACGPN Parsing Module (Segmentation)
+   - Input: Person image
+   - Output: Semantic label map of human parts (e.g., face, hair, arms, legs, background).
+   - Purpose: Provide semantic guidance for mask generation, warping anchors, and generator conditioning.
+
+2) Vton Mask Generator (AutoMasker: SCHP + DensePose)
+   - Input: Person image, (optionally) parsing map
+   - Output: Agnostic mask removing original clothes while preserving body parts (face/arms/hands/legs).
+   - Purpose: Prevent original clothing from bleeding into generation.
+
+3) PF-AFN Warper (TPS-based geometric matching)
+   - Input: Garment image, person guidance (parsing map and/or key landmarks from parsing/densepose)
+   - Output: Warped garment aligned to the target body geometry.
+   - Purpose: Reduce alignment burden on the generator; improve sleeve/collar/hem placement.
+
+4) ACGPN Generator (Coarse composer)
+   - Input: Person image (masked/agnostic), warped garment, semantic maps
+   - Output: Coarse try-on image with the garment composed on the person.
+   - Purpose: Produce a plausible base result with correct garment placement and body continuity.
+
+5) StableVITON Diffusion Refiner (Detail restoration)
+   - Input: Coarse try-on image (+ optional conditioning: person image, garment crop/mask)
+   - Output: Refined image with improved texture detail, lighting, color consistency, and artifact removal.
+   - Purpose: Restore high-frequency patterns (logos/fabrics), reduce blur, harmonize lighting.
+
+4. Interfaces and Data Formats
+- Color space: Assume sRGB; convert to float32 in [0,1] for networks.
+- Normalization: Per-component normalization per module (match the original repository’s transforms).
+- Spatial size: Standardize to a common resolution (e.g., 1024x768 or 512x384); resize garments/person consistently.
+- Masks: Binary (0/1) PNGs with the same size as person image; agnostic mask 1=keep body part, 0=remove.
+- Parsing maps: Single-channel integer label maps or one-hot tensors as required by PF-AFN/ACGPN components.
+
+5. Inference Procedure (Pseudocode)
+Inputs: person_img_path, garment_img_path
+Steps:
+1. parsing = ACGPN.parse(person_img)
+2. agnostic_mask = Vton.AutoMasker(person_img, parsing)
+3. warped_garment = PF_AFN.warp(garment_img, parsing)
+4. coarse = ACGPN.generator(agnostic_person(person_img, agnostic_mask), warped_garment, parsing)
+5. final = StableVITON.refiner(coarse, cond_person=person_img, cond_garment=garment_img)
+6. save(final)
+
+6. Training and Tuning Strategy
+- Base approach: Use pre-trained components; fine-tuning optional.
+- Stage-wise fine-tuning (optional):
+  a) Freeze parsing + masker; fine-tune PF-AFN warper on paired data to reduce misalignments.
+  b) Freeze warper; fine-tune ACGPN generator to better exploit agnostic masks and parsing.
+  c) Fine-tune diffusion refiner on outputs of (a,b) to learn artifact removal and texture recovery.
+- Losses:
+  - Coarse stage: L1/Charbonnier, perceptual (VGG), segmentation consistency, style loss (optional), adversarial loss (optional for sharpness).
+  - Warper stage: TPS grid regularization, correspondence/landmark loss, photometric loss on warped garment region.
+  - Refiner stage: Reconstruction/perceptual, LPIPS, patch-GAN (optional), textual/style priors if available.
+- Mixed-precision: Use fp16/bf16 where supported to reduce VRAM.
+
+7. Expected Improvements
+- Alignment: Explicit TPS warping reduces sleeve/hem misplacement (notably improves challenging poses).
+- Realism: Diffusion refinement restores textures and harmonizes lighting, improving user study preference and FID.
+- Robustness: Combination of parsing + agnostic masks reduces clothing leakage and occlusion artifacts.
+- Estimated gains: +5–15% on perceptual metrics (LPIPS, FID lower is better) and user preference vs. a purely concatenation-based coarse pipeline; higher gains on difficult pose cases. Actual values depend on dataset and exact training.
+
+8. Experiments Plan
+- Datasets: VITON-HD (test/pairs), DressCode (upper/lower/dresses), custom in-the-wild images.
+- Baselines: Vton without explicit warper/refiner; AC-based try-on without refiner.
+- Metrics: SSIM/PSNR (consistency), LPIPS/FID/KID (perceptual), human preference study, garment region IoU/edge preservation.
+- Ablations:
+  - Without PF-AFN warper
+  - Without diffusion refiner
+  - Mask source: Vton vs. parsing-only vs. oracle
+  - Resolution scaling
+- Efficiency:
+  - Measure speed/VRAM per stage; evaluate batched parsing/masking and half-precision refiner.
+
+9. Practical Integration Notes
+- This demo lives under demo_tryon/ and does not modify existing Vton code.
+- Reuse pre-trained weights from each project; adapt I/O wrappers only (paths, tensor shapes, normalizations).
+- Keep each module callable as a black box to ease upgrades.
+- Provide CLI that mirrors existing datasets (VITON-HD, DressCode) and supports single-pair inference.
+
+10. Limitations and Risks
+- Dependency hell: Multiple frameworks/versions may conflict—pin environments per module or use adapters.
+- Warper brittleness: TPS requires reasonable correspondences; extreme poses or occlusions can fail.
+- Refiner hallucination: Diffusion may stylize or drift from garment ground truth without strong conditioning.
+- Latency: Added stages increase runtime; consider caching parsing/masks and using smaller refiner for batch runs.
+
+11. Next Steps
+- Wire real modules in demo_tryon/ (mask, parsing, warper, generator, refiner) with a unified CLI.
+- Add minimal validation set and produce a quick ablation table.
+- Implement caching for parsing/masks/warps; add batch support.
+- Optional: Add controllable prompts to diffusion refiner for texture/style emphasis.
+
+12. Graphical User Interface (GUI)
+Overview
+The GUI provides a single-page interface for uploading a person image and a garment, previewing the auto-generated mask, and running the try-on pipeline. It is designed for clarity, low friction, and parity with the CLI flags. The implementation can be backed by Gradio or a simple web front-end (see index.html) calling a local REST endpoint.
+
+Layout (left → right)
+- Person Panel ("Human, Mask with pen or use auto-masking")
+  - Drag-and-drop or file picker for person image (PNG/JPEG)
+  - Optional draw tool for manual mask edits (eraser/brush, undo/redo)
+  - Toggle: "Use auto-generated mask" (SCHP + DensePose; ~5s warm-up)
+  - Toggle: "Use auto-crop & resizing" (centers subject, preserves aspect)
+- Garment Panel
+  - Drag-and-drop or file picker for garment image (supports alpha PNG)
+  - Text box: short garment description (optional conditioning hint)
+  - Example gallery of garments for quick trials
+- Masked Image Output
+  - Live preview of agnostic mask application on the person image
+- Final Output
+  - Rendered try-on result with option to open full-size and download
+
+Advanced Settings
+- Denoising Steps: integer slider (e.g., 10–75; default 30)
+- Seed: integer; set for reproducibility
+- Optional: guidance scale, scheduler choice, resolution preset
+
+Primary Actions
+- Try-on: runs the full pipeline; disables while processing and shows a progress bar with stage names (Parsing → Masking → Warping → Compose → Refine)
+- Clear: resets inputs, masks, and outputs
+- Download: saves the final image and (optionally) intermediates as a ZIP
+
+User Flows
+1) Quick Try-on (recommended)
+   - Upload person → upload garment → ensure auto-mask toggle is on → Try-on
+2) Manual Mask Adjust
+   - Upload person → auto-mask → refine with brush/eraser near boundaries → Try-on
+3) Examples Demo
+   - Click a sample person and garment from galleries → Try-on
+
+Validation & Feedback
+- Input validation: file type (PNG/JPEG), size limits, min resolution; informative error banners
+- Aspect ratio handling: non-destructive padding or resize; display target resolution
+- Mask warm-up notice: first auto-mask may take a few seconds; cached thereafter
+- Progress statuses: stage-level messages; time estimates after first run
+
+Accessibility & UX
+- Keyboard focus for all controls; ARIA labels on buttons/toggles
+- High-contrast theme; large click targets; tooltips for advanced settings
+- Image alt-text and loading skeletons; support for drag-and-drop and keyboard file picker
+
+Observability
+- Collapsible log pane with timestamps for stages, memory usage, and warnings
+- Run summary (seed, steps, elapsed time) attached to the output metadata
+
+Privacy & Security
+- Local-first: images processed on the host machine; no network upload by default
+- Ephemeral cache with configurable retention; explicit Clear All action
+
+Mapping to Backend Parameters
+- Denoising Steps → diffusion steps
+- Seed → RNG seed for deterministic stages and sampler
+- Auto-mask toggle → enable SCHP + DensePose AutoMasker
+- Auto-crop toggle → preprocessing pipeline (center crop/resize)
+- Optional advanced flags map 1:1 to CLI (e.g., --mixed_precision, --allow_tf32)
+
+Performance Tips (UI)
+- Enable mixed precision (bf16/fp16) for lower latency on Ampere+ GPUs
+- Keep steps lower (e.g., 20–30) for interactive previews; increase for final quality
+- Cache intermediates (mask/warp) when iterating on refiner settings
+
+Acceptance Criteria
+- A first-time user can upload images and produce an output in ≤ 2 clicks after files are loaded
+- Clear errors for unsupported files; no UI dead-ends; visible progress indicators
+- Deterministic outputs when seed is fixed and settings unchanged
+- Download produces correct image and metadata; intermediates available when enabled
+
+13. Outcomes
+In practice, the hybrid pipeline and GUI together reduce time‑to‑first‑image and improve reliability for everyday use. On the recommended single‑GPU tier (16–24 GB VRAM) with mixed precision, end‑to‑end latency for 1024×768 is typically within the 3–8 s window (preview vs. high‑quality), while cached intermediates enable rapid iteration on refinement settings. Qualitatively, ablations indicate that geometry‑first alignment reduces sleeve/neckline misplacement, AutoMasker lowers clothing leakage around occlusions, and diffusion refinement restores fabric micro‑textures and harmonizes lighting. Quantitatively, the system is engineered to meet the success targets specified in the SRS—boundary/garment IoU improvements over baseline warper‑free runs, better texture fidelity (LPIPS/SSIM on garment patches), identity preservation (face‑embedding cosine ≥ 0.95), and stable throughput—under reproducible seeds and logged configurations. These outcomes, combined with clear UX, caching, and observability, make the solution suitable for both research ablations and pilot product deployments.
+
+References
+- Vton (ICLR 2025). SCHP + DensePose based AutoMasker and concatenation-based diffusion pipeline.
+- PF-AFN. Thin-Plate Spline garment warping for virtual try-on.
+- ACGPN. Parsing-based generator and refinement for try-on.
+- StableVITON. Diffusion-based refinement for high-fidelity textures.

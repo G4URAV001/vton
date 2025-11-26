@@ -1,0 +1,1 @@
+source Vton/bin/activate && python app_inference.py --data_root_path /home/aura/VITON-HD --output_dir /home/aura/Vton/resource/demo/output --mixed_precision bf16 --allow_tf32

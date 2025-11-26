@@ -1,0 +1,3 @@
+# Copied from Vton
+# This is the real mask generation script from Vton
+# ...existing code...

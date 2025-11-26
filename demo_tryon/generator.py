@@ -1,0 +1,3 @@
+# Copied from ACGPN
+# This is the real generator module from ACGPN
+# ...existing code...

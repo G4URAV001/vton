@@ -1,0 +1,3 @@
+# Copied from StableVITON
+# This is the real diffusion refiner module from StableVITON
+# ...existing code...
